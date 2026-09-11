@@ -1,9 +1,15 @@
+from dataclasses import replace
+
+import pytest
+
+from production_orchestrator.approval import apply_production_plan
 from production_orchestrator.fixtures import (
     SCENARIOS,
     metallic_monogram_scenario,
     rush_order_scenario,
     team_jerseys_scenario,
 )
+from production_orchestrator.persistence import SQLiteShopRepository
 from production_orchestrator.planning import analyze_blockers, create_production_plan
 
 
@@ -63,6 +69,96 @@ def test_creates_stable_evidence_backed_production_plan() -> None:
         "capacity_conflict",
         "inventory_shortage",
     }
+
+
+@pytest.mark.parametrize("duration_hours", [1, 2])
+def test_schedules_unscheduled_order_without_capacity_conflict(duration_hours: int) -> None:
+    state = rush_order_scenario()
+    orders = dict(state.orders)
+    orders["RUSH-200"] = replace(orders["RUSH-200"], duration_hours=duration_hours, materials={})
+    state = replace(state, orders=orders)
+    original_schedule = state.schedule
+
+    plan = create_production_plan(state, target_order_id="RUSH-200")
+
+    assert plan.evidence == ()
+    assert len(plan.schedule_changes) == 1
+    change = plan.schedule_changes[0]
+    assert change.order_id == "RUSH-200"
+    assert change.machine_id == "EMB-01"
+    assert change.from_day is None
+    assert change.to_day == orders["RUSH-200"].requested_day
+    assert plan.procurement_actions == ()
+    assert state.schedule == original_schedule
+    assert plan == create_production_plan(state, target_order_id="RUSH-200")
+
+
+def test_replanning_after_approved_apply_does_not_duplicate_scheduled_order(tmp_path) -> None:
+    state = rush_order_scenario()
+    orders = dict(state.orders)
+    orders["RUSH-200"] = replace(orders["RUSH-200"], duration_hours=1, materials={})
+    repository = SQLiteShopRepository(
+        tmp_path / "shop.db",
+        clock=lambda: "2026-08-11T18:00:00Z",
+    )
+    repository.initialize(replace(state, orders=orders))
+    proposal_hashes = []
+    for expected_revision in (2, 3):
+        proposal = create_production_plan(repository.load_state(), "RUSH-200")
+        proposal_hashes.append(proposal.content_hash)
+        repository.record_decision(
+            proposal_hash=proposal.content_hash,
+            reviewed_hash=proposal.content_hash,
+            approved=True,
+            actor="operator@example.test",
+            reason="Proposed schedule accepted",
+        )
+
+        result = apply_production_plan(repository, proposal)
+
+        applied_state = repository.load_state()
+        assert result.applied_revision == applied_state.revision == expected_revision
+        assert sum(entry.order_id == "RUSH-200" for entry in applied_state.schedule) == 1
+
+    assert proposal_hashes[0] != proposal_hashes[1]
+    assert proposal.schedule_changes == ()
+    assert [event.event_type for event in repository.audit_events()] == [
+        "scenario_initialized",
+        "approval_granted",
+        "plan_applied",
+        "approval_granted",
+        "plan_applied",
+    ]
+
+
+def test_prefers_compatible_free_machine_without_displacing_existing_work() -> None:
+    state = rush_order_scenario()
+    machine = state.machines["EMB-01"]
+    state = replace(
+        state,
+        machines={
+            "EMB-03": replace(machine, machine_id="EMB-03"),
+            "EMB-02": replace(machine, machine_id="EMB-02"),
+            "EMB-01": machine,
+            "CUT-01": replace(machine, machine_id="CUT-01", machine_type="cutting"),
+        },
+    )
+    original_schedule = state.schedule
+
+    plan = create_production_plan(state, target_order_id="RUSH-200")
+
+    assert len(plan.schedule_changes) == 1
+    change = plan.schedule_changes[0]
+    assert change.order_id == "RUSH-200"
+    assert change.machine_id == "EMB-02"
+    assert change.from_day is None
+    assert change.to_day == state.orders["RUSH-200"].requested_day
+    assert plan.evidence == analyze_blockers(state, target_order_id="RUSH-200")
+    assert state.schedule == original_schedule
+    assert plan == create_production_plan(
+        replace(state, machines=dict(reversed(list(state.machines.items())))),
+        target_order_id="RUSH-200",
+    )
 
 
 def test_scenario_catalog_builds_plannable_states() -> None:

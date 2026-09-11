@@ -74,9 +74,33 @@ def create_production_plan(state: ShopState, target_order_id: str) -> Production
     target_order = state.orders[target_order_id]
     evidence = analyze_blockers(state, target_order_id)
     schedule_changes: list[ScheduleChange] = []
+    conflicted_machine_ids = {
+        blocker.resource_id for blocker in evidence if blocker.kind == "capacity_conflict"
+    }
+    available_machine = next(
+        (
+            machine
+            for machine in sorted(state.machines.values(), key=lambda machine: machine.machine_id)
+            if machine.machine_type == target_order.machine_type
+            and machine.machine_id not in conflicted_machine_ids
+        ),
+        None,
+    )
+    if available_machine is not None and not any(
+        entry.order_id == target_order_id for entry in state.schedule
+    ):
+        schedule_changes.append(
+            ScheduleChange(
+                order_id=target_order_id,
+                machine_id=available_machine.machine_id,
+                from_day=None,
+                to_day=target_order.requested_day,
+                reason="Schedule approved rush order",
+            )
+        )
 
     for blocker in evidence:
-        if blocker.kind != "capacity_conflict":
+        if blocker.kind != "capacity_conflict" or available_machine is not None:
             continue
         machine = state.machines[blocker.resource_id]
         hours_freed = 0
